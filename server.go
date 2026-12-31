@@ -1,28 +1,32 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	sessionHeader   = "X-Edu-Session"
-	loginModeHeader = "X-Edu-Login-Mode"
-	maxRequestBody  = 8 << 10
+	grantHeader    = "Authorization"
+	accessHeader   = "X-Assistant-Access"
+	maxRequestBody = 8 << 10
 )
 
 type chatServer struct {
-	assistant *assistant
-	sample    bool
-	examModes map[string]bool
-	timeout   time.Duration
-	inFlight  chan struct{}
+	assistant            *assistant
+	sample, internalHTTP bool
+	service              string
+	timeout              time.Duration
+	inFlight             chan struct{}
 }
 
 func (s *chatServer) routes() http.Handler {
@@ -55,7 +59,11 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 
 	var input chatInput
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
-	if err := decodeJSON(r.Body, &input, true); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err == nil {
+		err = decodeJSON(bytes.NewReader(raw), &input, true)
+	}
+	if err != nil || !utf8.Valid(raw) {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large")
@@ -64,31 +72,53 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	var topic map[string]json.RawMessage
+	if fields["context"] != nil && (json.Unmarshal(fields["context"], &topic) != nil || topic == nil || (len(topic) > 0 && !validText(input.Context.WikiTopic, 64))) {
+		writeError(w, 400, "invalid_request")
+		return
+	}
+	input.Message = strings.TrimSpace(input.Message)
 	if !validText(input.Message, 1000) ||
 		(strings.TrimSpace(input.Context.WikiTopic) != "" && !validText(input.Context.WikiTopic, 64)) {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
 
-	session := strings.TrimSpace(r.Header.Get(sessionHeader))
-	if len(r.Header.Values(sessionHeader)) > 1 || len(session) > 4096 {
-		writeError(w, http.StatusBadRequest, "invalid_session_header")
+	grant, ok := strings.CutPrefix(r.Header.Get(grantHeader), "Bearer ")
+	access := r.Header.Get(accessHeader)
+	if s.sample && access == "" {
+		access = "login_required"
+		if ok {
+			access = "granted"
+		}
+	}
+	if !s.sample {
+		if r.TLS == nil && (!s.internalHTTP || r.Host != internalChatHost) {
+			writeError(w, 400, "secure_transport_required")
+			return
+		}
+		if s.service == "" || len(r.Header.Values("X-Assistant-Service")) != 1 || subtle.ConstantTimeCompare([]byte(s.service), []byte(r.Header.Get("X-Assistant-Service"))) != 1 {
+			writeError(w, 403, "forbidden")
+			return
+		}
+	}
+	validAccess := false
+	switch access {
+	case "granted":
+		validAccess = ok && grant != "" && len(r.Header.Values(grantHeader)) == 1
+	case "login_required", "exam_disabled", "exam_unavailable":
+		validAccess = len(r.Header.Values(grantHeader)) == 0
+	}
+	if !validAccess || len(r.Header.Values(accessHeader)) > 1 || r.URL.RawQuery != "" ||
+		r.Header.Get("Cookie") != "" || r.Header.Get("X-Edu-Session") != "" || r.Header.Get("xauat") != "" {
+		writeError(w, 400, "invalid_request")
 		return
 	}
-	if !s.sample && session != "" && r.TLS == nil {
-		writeError(w, http.StatusBadRequest, "secure_transport_required")
-		return
-	}
-	modes := r.Header.Values(loginModeHeader)
-	allowed := s.sample || (len(modes) == 1 && s.examModes[modes[0]])
-	if len(modes) == 0 && session == "" && len(s.examModes) > 0 {
-		// Let an unauthenticated caller reach the sign-in prompt.
-		allowed = true
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
-	out := s.assistant.respond(ctx, input, session, allowed)
+	out := s.assistant.respond(ctx, input, grant, access)
 	if r.Context().Err() != nil {
 		return
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,8 +16,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func sampleServer() *chatServer {
@@ -35,7 +34,7 @@ func newChatRequest(ctx context.Context, base, message, topic, session string) *
 	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	if session != "" {
-		r.Header.Set(sessionHeader, session)
+		r.Header.Set(grantHeader, "Bearer "+session)
 	}
 	return r
 }
@@ -128,50 +127,37 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 	const (
 		modelKey    = "model-secret"
 		wikiKey     = "wiki-secret"
-		luminousKey = "luminous-secret"
+		callbackKey = "luminous-secret"
 		studentID   = "20261234"
-		cookieA     = "JSESSIONID=alpha-secret; SID=interior-secret"
-		cookieB     = "JSESSIONID=bravo-secret"
+		grantA      = "alpha-secret"
+		grantB      = "bravo-secret"
 	)
-	secrets := []string{modelKey, wikiKey, luminousKey, studentID, "alpha-secret", "interior-secret", "bravo-secret"}
+	secrets := []string{modelKey, wikiKey, callbackKey, studentID, "alpha-secret", "interior-secret", "bravo-secret"}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	var toolCalls atomic.Int32
-	lumMCP := mcp.NewServer(&mcp.Implementation{Name: "test-luminous", Version: "1"}, nil)
-	lumMCP.AddTool(&mcp.Tool{Name: "get_exam_arrangements", InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		toolCalls.Add(1)
-		var args map[string]string
-		if json.Unmarshal(request.Params.Arguments, &args) != nil || len(args) != 2 || args["school_code"] != "XAUAT" {
-			t.Error("unexpected Luminous tool arguments")
-		}
-		var name, location string
-		switch args["cookie"] {
-		case cookieA:
-			name, location = "学生 A 的数学", "A101"
-		case cookieB:
-			name, location = "学生 B 的英语", "B202"
-		case "expired":
-			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "上游返回 HTTP 401"}}}, nil
-		case "empty":
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "[]"}}}, nil
-		default:
-			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "unexpected: " + cookieA}}}, nil
-		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{},
-			StructuredContent: []map[string]string{{
-				"name": name, "location": location, "time": "2026-11-24 10:00-11:00", "studentId": studentID, "seat": "32",
-			}},
-		}, nil
-	})
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return lumMCP },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	lum := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/mcp" || r.Header.Get("Authorization") != "Bearer "+luminousKey ||
-			r.Header.Get(sessionHeader) != "" || r.Header.Get("Cookie") != "" {
-			t.Error("unexpected Luminous HTTP request")
+		toolCalls.Add(1)
+		if r.Method != "GET" || r.URL.RequestURI() != "/v1/internal/assistant/exams" || r.Header.Get("X-Assistant-Service") != callbackKey || r.Header.Get("Cookie") != "" {
+			t.Error("bad callback")
 		}
-		handler.ServeHTTP(w, r)
+		var name, loc string
+		switch r.Header.Get("Authorization") {
+		case "Bearer " + grantA:
+			name, loc = "学生 A 的数学", "A101"
+		case "Bearer " + grantB:
+			name, loc = "学生 B 的英语", "B202"
+		case "Bearer expired":
+			writeError(w, 401, "school_session_expired")
+			return
+		case "Bearer empty":
+			writeJSON(w, 200, map[string]any{"exams": []exam{}})
+			return
+		default:
+			writeError(w, 401, "invalid_grant")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"exams": []exam{{Name: name, Location: loc, Time: "2026-11-24 10:00-11:00"}}})
 	}))
 	defer lum.Close()
 
@@ -179,7 +165,7 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 		t.Helper()
 		body, err := io.ReadAll(r.Body)
 		if err != nil || r.Method != http.MethodPost || r.URL.Path != path ||
-			r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("Cookie") != "" || r.Header.Get(sessionHeader) != "" {
+			r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("Cookie") != "" || r.Header.Get("X-Assistant-Service") != "" {
 			t.Error("unexpected upstream HTTP request")
 		}
 		for _, secret := range secrets {
@@ -287,11 +273,11 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 	s := &chatServer{
 		assistant: &assistant{
 			model: &openAIModel{endpoint: model.URL + "/v1/chat/completions", name: "test-model", http: upstreamHTTP(modelKey, time.Second)},
-			exams: &luminousClient{endpoint: lum.URL + "/mcp", http: upstreamHTTP(luminousKey, time.Second), logger: logger},
+			exams: &eduClient{endpoint: lum.URL + "/v1/internal/assistant/exams", service: callbackKey, http: upstreamHTTP("", time.Second), logger: logger},
 			wiki:  &luckyWikiClient{endpoint: wiki.URL + "/api/mcp", http: upstreamHTTP(wikiKey, time.Second), logger: logger},
-			now:   fixedTime, wikiBase: defaultWikiOrigin, secrets: []string{modelKey, wikiKey, luminousKey},
+			now:   fixedTime, wikiBase: defaultWikiOrigin, secrets: []string{modelKey, wikiKey, callbackKey},
 		},
-		examModes: map[string]bool{"0": true}, timeout: 3 * time.Second, inFlight: make(chan struct{}, 2),
+		service: "chat-key", timeout: 3 * time.Second, inFlight: make(chan struct{}, 2),
 	}
 	server := httptest.NewTLSServer(s.routes())
 	defer server.Close()
@@ -299,8 +285,14 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 	call := func(message, session, mode, code, card string) string {
 		t.Helper()
 		r := newChatRequest(context.Background(), server.URL, message, "", session)
-		if mode != "" {
-			r.Header.Set(loginModeHeader, mode)
+		r.Header.Set("X-Assistant-Service", "chat-key")
+		if session == "" {
+			r.Header.Set(accessHeader, "login_required")
+		} else if mode == "0" {
+			r.Header.Set(accessHeader, "granted")
+		} else {
+			r.Header.Del(grantHeader)
+			r.Header.Set(accessHeader, "exam_disabled")
 		}
 		response, err := server.Client().Do(r)
 		if err != nil {
@@ -320,22 +312,22 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 		return string(body)
 	}
 
-	a := call("考试 "+studentID+" "+cookieA, cookieA, "0", "ok", "exam_card")
-	b := call("下一场考试", cookieB, "0", "ok", "exam_card")
+	a := call("考试 "+studentID+" "+grantA, grantA, "0", "ok", "exam_card")
+	b := call("下一场考试", grantB, "0", "ok", "exam_card")
 	if !strings.Contains(a, "A101") || strings.Contains(a, "B202") || !strings.Contains(b, "B202") || strings.Contains(b, "A101") {
 		t.Error("fixture sessions returned incorrect personal data")
 	}
-	call("考试", cookieA, "1", "exam_disabled", "")
-	call("考试", cookieA, "", "exam_disabled", "")
+	call("考试", grantA, "1", "exam_disabled", "")
+	call("考试", grantA, "", "exam_disabled", "")
 	call("考试", "", "0", "login_required", "")
 	call("考试", "", "", "login_required", "")
 	call("考试", "expired", "0", "login_required", "")
 	call("考试", "empty", "0", "no_upcoming_exam", "")
 	call("考试", "failure", "0", "exam_unavailable", "")
 	if got := toolCalls.Load(); got != 5 {
-		t.Errorf("unexpected Luminous tool call count %d", got)
+		t.Errorf("unexpected EduApi tool call count %d", got)
 	}
-	answer := call("校园卡怎么补办，学号 "+studentID+"，SID=interior-secret "+modelKey, cookieA, "", "ok", "wiki_source_card")
+	answer := call("校园卡怎么补办，学号 "+studentID+"，SID=interior-secret "+modelKey, grantA, "", "ok", "wiki_source_card")
 	if !strings.Contains(answer, articleURL(defaultWikiOrigin, "生活/校园卡")) {
 		t.Fatal("response omitted source URL")
 	}
@@ -345,12 +337,12 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 		t.Errorf("unexpected upstream call count: wiki %d, model %d", wikiCalls.Load(), modelCalls.Load())
 	}
 
-	req := newChatRequest(context.Background(), "", "考试", "", cookieA)
-	req.Header.Set(loginModeHeader, "0")
+	req := newChatRequest(context.Background(), "", "考试", "", grantA)
+	req.Header.Set(accessHeader, "granted")
 	rec := httptest.NewRecorder()
 	s.routes().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "secure_transport_required") {
-		t.Fatal("accepted live cookie over cleartext")
+		t.Fatal("accepted live grant over cleartext")
 	}
 	for _, secret := range secrets {
 		if strings.Contains(logs.String(), secret) {
@@ -468,6 +460,7 @@ func TestUpstreamHTTPKeepsCredentialsOnConfiguredOrigin(t *testing.T) {
 func TestPublishedSSEExamplesMatchService(t *testing.T) {
 	router := sampleServer().routes()
 	for _, example := range []struct{ file, message, session string }{
+		{"examples/login.sse", "考试", ""},
 		{"examples/next-exam.sse", "我下一场考试是什么时候", "sample-session"},
 		{"examples/wiki-source.sse", "校园卡丢了怎么补办", ""},
 	} {
@@ -505,6 +498,125 @@ func TestSampleModeWiringAndArticle(t *testing.T) {
 		serveSampleArticle(page, httptest.NewRequest(http.MethodGet, tc.path, nil))
 		if page.Code != tc.status || (tc.status == http.StatusOK && strings.TrimSpace(page.Body.String()) != sampleArticleSummary) {
 			t.Fatalf("unexpected article response: %d %s", page.Code, page.Body)
+		}
+	}
+}
+
+func TestPRDContracts(t *testing.T) {
+	for _, tc := range []struct{ file, code, card string }{{"exam", "ok", "exam_card"}, {"wiki", "ok", "wiki_source_card"}, {"login", "login_required", ""}} {
+		raw, err := os.ReadFile("testdata/" + tc.file + ".sse")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEvents(t, string(raw), tc.code, tc.card)
+		rec := httptest.NewRecorder()
+		for _, block := range strings.Split(strings.TrimSuffix(string(raw), "\n\n"), "\n\n") {
+			event, payload, ok := strings.Cut(block, "\ndata: ")
+			if !ok {
+				t.Fatal("incomplete event")
+			}
+			name := strings.TrimPrefix(event, "event: ")
+			var target any
+			switch name {
+			case "text":
+				target = &struct {
+					Text string `json:"text"`
+				}{}
+			case "done":
+				target = &struct {
+					Code  string `json:"code"`
+					Topic string `json:"wikiTopic,omitempty"`
+				}{}
+			case "component":
+				var data any = &exam{}
+				if tc.card == "wiki_source_card" {
+					data = &wikiSource{}
+				}
+				target = &component{Data: data}
+			}
+			if err := decodeJSON(strings.NewReader(payload), target, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeEvent(rec, name, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(rec.Body.Bytes(), raw) {
+			t.Fatal("contract drift", tc.file)
+		}
+	}
+}
+
+func TestServiceAccessBoundary(t *testing.T) {
+	s := sampleServer()
+	s.sample = false
+	s.service = "fixture"
+	for _, tc := range []struct {
+		service, access, grant string
+		status                 int
+		code                   string
+	}{
+		{"", "login_required", "", 403, "forbidden"},
+		{"fixture", "granted", "", 400, "invalid_request"},
+		{"fixture", "login_required", "forged", 400, "invalid_request"},
+		{"fixture", "exam_unavailable", "", 200, "exam_unavailable"},
+		{"fixture", "exam_disabled", "", 200, "exam_disabled"},
+	} {
+		r := newChatRequest(context.Background(), "https://internal", "考试", "", tc.grant)
+		r.TLS = &tls.ConnectionState{}
+		r.Header.Set("X-Assistant-Service", tc.service)
+		r.Header.Set(accessHeader, tc.access)
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, r)
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) {
+			t.Fatalf("unexpected status %d", rec.Code)
+		}
+	}
+}
+
+func TestInternalHTTPRequiresExactPairAndCredentials(t *testing.T) {
+	const callback = "http://xauat-eduapi:8080/v1/internal/assistant/exams"
+	env := map[string]string{"APP_MODE": "live", "EDU_EXAMS_URL": callback, "MODEL_BASE_URL": "https://model.example/v1", "MODEL_NAME": "fixture", "MODEL_API_KEY": "model", "WIKI_MCP_TOKEN": "wiki", "CHAT_SERVICE_KEY": "inbound", "CALLBACK_SERVICE_KEY": "outbound"}
+	get := func(key string) string { return env[key] }
+	if _, err := loadConfig(get); err == nil {
+		t.Fatal("missing opt-in")
+	}
+	env["ALLOW_INTERNAL_HTTP"] = "true"
+	cfg, err := loadConfig(get)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct{ key, value string }{
+		{"EDU_EXAMS_URL", callback + "?"}, {"EDU_EXAMS_URL", callback + "#"},
+		{"EDU_EXAMS_URL", strings.Replace(callback, "8080", "8082", 1)},
+		{"EDU_EXAMS_URL", strings.Replace(callback, "xauat-eduapi", "xauat-eduapi.example", 1)},
+		{"EDU_EXAMS_URL", strings.Replace(callback, "xauat-eduapi", "user@xauat-eduapi", 1)},
+		{"EDU_EXAMS_URL", callback + "/other"}, {"EDU_EXAMS_URL", "https://edu.example/v1/internal/assistant/exams"},
+		{"MODEL_BASE_URL", "http://model.example/v1"}, {"WIKI_MCP_URL", "http://baike.xauat.site/api/mcp"},
+		{"CALLBACK_SERVICE_KEY", "inbound"}, {"ALLOW_INTERNAL_HTTP", "typo"},
+	} {
+		previous := env[bad.key]
+		env[bad.key] = bad.value
+		if _, err := loadConfig(get); err == nil {
+			t.Errorf("accepted invalid %s", bad.key)
+		}
+		env[bad.key] = previous
+	}
+	s := cfg.server(slog.New(slog.DiscardHandler))
+	s.assistant.model = sampleData{now: fixedTime}
+	for _, tc := range []struct {
+		host, service string
+		status        int
+	}{
+		{"xauat-data-ai:8080", "inbound", 200}, {"xauat-data-ai:8080", "", 403}, {"xauat-data-ai:8080", "incorrect", 403}, {"other:8080", "inbound", 400},
+	} {
+		r := newChatRequest(context.Background(), "http://"+tc.host, "考试", "", "")
+		r.Header.Set(accessHeader, "login_required")
+		r.Header.Set("X-Assistant-Service", tc.service)
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Errorf("status %d, want %d", w.Code, tc.status)
 		}
 	}
 }

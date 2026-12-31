@@ -57,7 +57,7 @@ type languageModel interface {
 }
 
 type examProvider interface {
-	Exams(ctx context.Context, session string) ([]exam, error)
+	Exams(ctx context.Context, grant string) ([]exam, error)
 }
 
 type wikiProvider interface {
@@ -94,13 +94,8 @@ type assistant struct {
 	secrets  []string
 }
 
-func (a *assistant) respond(ctx context.Context, input chatInput, session string, examAllowed bool) reply {
-	secrets := append(append([]string(nil), a.secrets...), session)
-	for _, pair := range strings.Split(session, ";") {
-		if _, value, ok := strings.Cut(pair, "="); ok && len(strings.TrimSpace(value)) >= 4 {
-			secrets = append(secrets, strings.TrimSpace(value))
-		}
-	}
+func (a *assistant) respond(ctx context.Context, input chatInput, grant string, access string) reply {
+	secrets := append(append([]string(nil), a.secrets...), grant)
 	message := cleanInput(input.Message, secrets)
 	topic := cleanInput(input.Context.WikiTopic, secrets)
 	if message == "" {
@@ -113,7 +108,7 @@ func (a *assistant) respond(ctx context.Context, input chatInput, session string
 	}
 	switch task.Intent {
 	case "next_exam":
-		return a.nextExam(ctx, session, examAllowed, secrets)
+		return a.nextExam(ctx, grant, access, secrets)
 	case "wiki":
 		query := cleanInput(task.Query, secrets)
 		if !validText(query, 64) {
@@ -121,22 +116,25 @@ func (a *assistant) respond(ctx context.Context, input chatInput, session string
 		}
 		return a.answerWiki(ctx, message, query, secrets)
 	case "unsupported":
-		return reply{Code: "unsupported", Text: "我目前可以查询下一场考试和校园办事资料。"}
+		return reply{Code: "unsupported", Text: "我目前可以查询下一场考试和校园办事资料。试试“我下一场考试是什么时候”或“校园卡丢了怎么补办”。"}
 	default:
 		return reply{Code: "model_unavailable", Text: "校园助手暂时无法理解问题，请稍后重试。"}
 	}
 }
 
-func (a *assistant) nextExam(ctx context.Context, session string, allowed bool, secrets []string) reply {
+func (a *assistant) nextExam(ctx context.Context, grant string, access string, secrets []string) reply {
 	unavailable := reply{Code: "exam_unavailable", Text: "暂时无法查询考试安排，请稍后重试。"}
 	login := reply{Code: "login_required", Text: "请在光序重新登录教务后再查询考试。"}
-	if !allowed {
+	if access == "exam_unavailable" {
+		return unavailable
+	}
+	if access == "exam_disabled" {
 		return reply{Code: "exam_disabled", Text: "当前登录类型暂未开放考试查询。"}
 	}
-	if session == "" {
+	if grant == "" {
 		return login
 	}
-	items, err := a.exams.Exams(ctx, session)
+	items, err := a.exams.Exams(ctx, grant)
 	if errors.Is(err, errLoginRequired) {
 		return login
 	}
@@ -182,7 +180,7 @@ func selectExam(items []exam, now time.Time) (*exam, error) {
 		if err != nil {
 			return nil, errUpstream
 		}
-		if _, err := time.Parse("15:04", parts[3]); err != nil {
+		if _, err := time.Parse("15:04", parts[3]); err != nil || parts[3] <= parts[2] {
 			return nil, errUpstream
 		}
 		if start.After(now) && (next == nil || start.Before(earliest)) {
@@ -227,7 +225,7 @@ func (a *assistant) answerWiki(ctx context.Context, message, query string, secre
 			continue
 		}
 		publicDoc := *doc
-		publicDoc.Markdown = credentialLabel.ReplaceAllString(redactSecrets(doc.Markdown, secrets), " ")
+		publicDoc.Markdown = studentNumber.ReplaceAllString(credentialLabel.ReplaceAllString(redactSecrets(doc.Markdown, secrets), " "), " ")
 		articles = append(articles, publicDoc)
 	}
 	if len(articles) == 0 {
@@ -267,12 +265,12 @@ func unavailableWiki() reply {
 }
 
 func wikiNotFound(query string) reply {
-	return reply{Code: "wiki_not_found", Text: "暂未找到能回答这个问题的已发布校园百科文章。", WikiTopic: query}
+	return reply{Code: "wiki_not_found", Text: "暂未找到能回答这个问题的已发布校园百科文章，请换个关键词。", WikiTopic: query}
 }
 
 func validText(text string, maxRunes int) bool {
 	trimmed := strings.TrimSpace(text)
-	return trimmed != "" && len([]rune(trimmed)) <= maxRunes && strings.IndexFunc(trimmed, func(r rune) bool {
+	return trimmed != "" && len([]rune(text)) <= maxRunes && strings.IndexFunc(text, func(r rune) bool {
 		return unicode.IsControl(r) && r != '\n'
 	}) < 0
 }

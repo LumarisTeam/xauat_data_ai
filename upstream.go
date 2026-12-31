@@ -8,68 +8,51 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
-	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"time"
 )
 
 const maxUpstreamBody = 1 << 20
 
-type luminousClient struct {
-	endpoint string
-	http     *http.Client
-	logger   *slog.Logger
+type eduClient struct {
+	endpoint, service string
+	http              *http.Client
+	logger            *slog.Logger
 }
 
-func (l *luminousClient) Exams(ctx context.Context, cookie string) (_ []exam, err error) {
+func (e *eduClient) Exams(ctx context.Context, grant string) (_ []exam, err error) {
 	start := time.Now()
-	defer func() { logTool(l.logger, "get_exam_arrangements", start, err) }()
-	client := mcp.NewClient(&mcp.Implementation{Name: "xauat-data-ai", Version: "1.0.0"},
-		&mcp.ClientOptions{Logger: slog.New(slog.DiscardHandler)})
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: l.endpoint, HTTPClient: l.http, DisableStandaloneSSE: true, MaxRetries: -1,
-	}, nil)
+	defer func() { logTool(e.logger, "get_exam_arrangements", start, err) }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.endpoint, nil)
 	if err != nil {
 		return nil, errUpstream
 	}
-	defer session.Close()
-
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "get_exam_arrangements",
-		Arguments: map[string]string{"school_code": "XAUAT", "cookie": cookie},
-	})
-	if err != nil || result == nil {
+	req.Header.Set("Authorization", "Bearer "+grant)
+	req.Header.Set("X-Assistant-Service", e.service)
+	res, err := e.http.Do(req)
+	if err != nil {
 		return nil, errUpstream
 	}
-	if result.IsError {
-		for _, content := range result.Content {
-			if msg, ok := content.(*mcp.TextContent); ok {
-				switch strings.TrimSpace(msg.Text) {
-				case "上游返回 HTTP 401", "上游返回 HTTP 403":
-					return nil, errLoginRequired
-				}
-			}
-		}
+	defer res.Body.Close()
+	var body struct {
+		Exams []exam `json:"exams"`
+		Code  string `json:"code"`
+	}
+	if decodeJSON(res.Body, &body, false) != nil {
 		return nil, errUpstream
 	}
-
-	var items []exam
-	if result.StructuredContent != nil {
-		raw, err := json.Marshal(result.StructuredContent)
-		if err != nil || json.Unmarshal(raw, &items) != nil || items == nil {
+	if res.StatusCode == 401 && body.Code == "school_session_expired" {
+		return nil, errLoginRequired
+	}
+	if res.StatusCode != 200 || body.Exams == nil || body.Code != "" {
+		return nil, errUpstream
+	}
+	for _, item := range body.Exams {
+		if !validText(item.Name, 256) || !validText(item.Location, 256) || len(item.Time) != 22 || item.Time[10] != ' ' || item.Time[16] != '-' {
 			return nil, errUpstream
 		}
-		return items, nil
 	}
-	for _, content := range result.Content {
-		if msg, ok := content.(*mcp.TextContent); ok {
-			if json.Unmarshal([]byte(msg.Text), &items) == nil && items != nil {
-				return items, nil
-			}
-		}
-	}
-	return nil, errUpstream
+	return body.Exams, nil
 }
 
 type luckyWikiClient struct {

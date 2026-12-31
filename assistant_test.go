@@ -55,24 +55,21 @@ func TestArticleURL(t *testing.T) {
 	}
 }
 
-func TestLiveExamIsDisabledByDefault(t *testing.T) {
+func TestLiveRequiresTLS(t *testing.T) {
 	env := map[string]string{
 		"APP_MODE": "live", "WIKI_MCP_TOKEN": "wiki-key", "MODEL_API_KEY": "model-key",
 		"MODEL_NAME": "test-model", "MODEL_BASE_URL": "https://model.example/v1",
 	}
 	get := func(key string) string { return env[key] }
-	cfg, err := loadConfig(get)
-	if err != nil || cfg.sample || len(cfg.examModes) != 0 {
-		t.Fatalf("unexpected live defaults, err = %v", err)
-	}
-	env["EXAM_VERIFIED_LOGIN_MODES"] = "0"
+	env["EDU_EXAMS_URL"] = "https://edu.example/v1/internal/assistant/exams"
+	env["CHAT_SERVICE_KEY"] = "chat"
+	env["CALLBACK_SERVICE_KEY"] = "callback"
 	if _, err := loadConfig(get); err == nil {
-		t.Fatal("exam enabled without TLS")
+		t.Fatal("accepted cleartext")
 	}
-	env["TLS_CERT_FILE"], env["TLS_KEY_FILE"] = "cert.pem", "key.pem"
-	cfg, err = loadConfig(get)
-	if err != nil || !cfg.examModes["0"] || cfg.examModes["1"] {
-		t.Fatalf("unexpected enabled modes, err = %v", err)
+	env["TLS_CERT_FILE"], env["TLS_KEY_FILE"] = "cert", "key"
+	if _, err := loadConfig(get); err != nil {
+		t.Fatal(err)
 	}
 	env["MODEL_BASE_URL"] = "http://model.example/v1"
 	if _, err := loadConfig(get); err == nil {

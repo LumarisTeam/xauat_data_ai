@@ -18,25 +18,28 @@ import (
 	_ "time/tzdata"
 )
 
-const defaultWikiOrigin = "https://baike.xauat.site"
+const (
+	defaultWikiOrigin = "https://baike.xauat.site"
+	internalChatHost  = "xauat-data-ai:8080"
+	internalExamsURL  = "http://xauat-eduapi:8080/v1/internal/assistant/exams"
+)
 
 type config struct {
 	addr, cert, key                   string
-	sample                            bool
-	examModes                         map[string]bool
+	sample, internalHTTP              bool
+	service                           string
 	timeout                           time.Duration
 	concurrency                       int
-	luminousURL, luminousToken        string
+	eduURL, callbackKey               string
 	wikiMCPURL, wikiToken, wikiOrigin string
 	modelURL, modelKey, model         string
 }
 
 func loadConfig(get func(string) string) (config, error) {
 	c := config{
-		addr:      valueOr(get("LISTEN_ADDR"), "127.0.0.1:8080"),
-		cert:      get("TLS_CERT_FILE"),
-		key:       get("TLS_KEY_FILE"),
-		examModes: make(map[string]bool),
+		addr: valueOr(get("LISTEN_ADDR"), "127.0.0.1:8080"),
+		cert: get("TLS_CERT_FILE"),
+		key:  get("TLS_KEY_FILE"),
 	}
 	host, port, err := net.SplitHostPort(c.addr)
 	if err != nil {
@@ -71,11 +74,29 @@ func loadConfig(get func(string) string) (config, error) {
 		return c, errors.New("APP_MODE must be sample or live")
 	}
 
-	for _, name := range []string{"LUMINOUS_MCP_URL", "WIKI_MCP_URL", "WIKI_ORIGIN", "MODEL_BASE_URL"} {
+	switch get("ALLOW_INTERNAL_HTTP") {
+	case "true":
+		c.internalHTTP = true
+		if c.cert != "" || get("EDU_EXAMS_URL") != internalExamsURL {
+			return c, errors.New("internal HTTP requires the exact xauat-eduapi callback URL and no TLS files")
+		}
+		c.eduURL = internalExamsURL
+	case "", "false":
+		if c.cert == "" {
+			return c, errors.New("live requires TLS unless ALLOW_INTERNAL_HTTP=true")
+		}
+	default:
+		return c, errors.New("ALLOW_INTERNAL_HTTP must be true or false")
+	}
+
+	for _, name := range []string{"EDU_EXAMS_URL", "WIKI_MCP_URL", "WIKI_ORIGIN", "MODEL_BASE_URL"} {
+		if name == "EDU_EXAMS_URL" && c.internalHTTP {
+			continue
+		}
 		var value string
 		switch name {
-		case "LUMINOUS_MCP_URL":
-			value = valueOr(get(name), "https://luminous.xauat.site/mcp")
+		case "EDU_EXAMS_URL":
+			value = get(name)
 		case "WIKI_MCP_URL":
 			value = valueOr(get(name), defaultWikiOrigin+"/api/mcp")
 		case "WIKI_ORIGIN":
@@ -89,8 +110,11 @@ func loadConfig(get func(string) string) (config, error) {
 			return c, fmt.Errorf("%s must be an HTTPS URL without credentials, query or fragment", name)
 		}
 		switch name {
-		case "LUMINOUS_MCP_URL":
-			c.luminousURL = parsed.String()
+		case "EDU_EXAMS_URL":
+			if parsed.Path != "/v1/internal/assistant/exams" {
+				return c, errors.New("invalid EDU_EXAMS_URL path")
+			}
+			c.eduURL = parsed.String()
 		case "WIKI_MCP_URL":
 			c.wikiMCPURL = parsed.String()
 		case "WIKI_ORIGIN":
@@ -103,23 +127,15 @@ func loadConfig(get func(string) string) (config, error) {
 		}
 	}
 	c.wikiToken = strings.TrimSpace(get("WIKI_MCP_TOKEN"))
-	c.luminousToken = strings.TrimSpace(get("LUMINOUS_MCP_TOKEN"))
+	c.callbackKey = strings.TrimSpace(get("CALLBACK_SERVICE_KEY"))
 	c.modelKey = strings.TrimSpace(get("MODEL_API_KEY"))
 	c.model = strings.TrimSpace(get("MODEL_NAME"))
 	if c.wikiToken == "" || c.modelKey == "" || c.model == "" {
 		return c, errors.New("live mode requires WIKI_MCP_TOKEN, MODEL_API_KEY and MODEL_NAME")
 	}
-	if modes := strings.TrimSpace(get("EXAM_VERIFIED_LOGIN_MODES")); modes != "" {
-		if c.cert == "" {
-			return c, errors.New("enabling live exams requires TLS_CERT_FILE and TLS_KEY_FILE")
-		}
-		for _, mode := range strings.Split(modes, ",") {
-			mode = strings.TrimSpace(mode)
-			if mode != "0" && mode != "1" {
-				return c, errors.New("EXAM_VERIFIED_LOGIN_MODES must contain only 0 or 1")
-			}
-			c.examModes[mode] = true
-		}
+	c.service = strings.TrimSpace(get("CHAT_SERVICE_KEY"))
+	if c.service == "" || c.callbackKey == "" || c.service == c.callbackKey || c.wikiOrigin != defaultWikiOrigin {
+		return c, errors.New("live requires distinct chat and callback credentials and trusted wiki origin")
 	}
 	return c, nil
 }
@@ -137,12 +153,17 @@ func (c config) server(logger *slog.Logger) *chatServer {
 		sample := sampleData{now: a.now}
 		a.model, a.exams, a.wiki = sample, sample, sample
 	} else {
-		a.secrets = []string{c.luminousToken, c.wikiToken, c.modelKey}
+		a.secrets = []string{c.service, c.callbackKey, c.wikiToken, c.modelKey}
 		a.model = &openAIModel{endpoint: c.modelURL, name: c.model, http: upstreamHTTP(c.modelKey, 8*time.Second)}
-		a.exams = &luminousClient{endpoint: c.luminousURL, http: upstreamHTTP(c.luminousToken, 8*time.Second), logger: logger}
+		callback := upstreamHTTP("", 8*time.Second)
+		if c.internalHTTP {
+			// Never send the grant or callback key through HTTP_PROXY.
+			callback.Transport = upstreamTransport{base: &http.Transport{Proxy: nil}}
+		}
+		a.exams = &eduClient{endpoint: c.eduURL, service: c.callbackKey, http: callback, logger: logger}
 		a.wiki = &luckyWikiClient{endpoint: c.wikiMCPURL, http: upstreamHTTP(c.wikiToken, 5*time.Second), logger: logger}
 	}
-	return &chatServer{assistant: a, sample: c.sample, examModes: c.examModes, timeout: c.timeout, inFlight: make(chan struct{}, c.concurrency)}
+	return &chatServer{assistant: a, sample: c.sample, internalHTTP: c.internalHTTP, service: c.service, timeout: c.timeout, inFlight: make(chan struct{}, c.concurrency)}
 }
 
 func run() error {

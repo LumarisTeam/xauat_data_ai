@@ -8,9 +8,18 @@ services:
     environment:
       LISTEN_ADDR: :8080
     ports:
-      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8080}:8080"
+      - "127.0.0.1:${APP_PORT:-8082}:8080"
+    networks:
+      xauat-net:
+        aliases:
+          - xauat-data-ai
     read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+networks:
+  xauat-net:
+    external: true
+    name: ${NETWORK_NAME:-xauat-net}

@@ -1,0 +1,9 @@
+event: text
+data: {"text":"请先在样例系统挂失，再到样例窗口补办。\n原文《校园卡补办（样例）》\nhttps://baike.xauat.site/zh/wiki/example/card"}
+
+event: component
+data: {"version":1,"type":"wiki_source_card","data":{"title":"校园卡补办（样例）","summary":"请先在样例系统挂失，再到样例窗口补办。","url":"https://baike.xauat.site/zh/wiki/example/card"}}
+
+event: done
+data: {"code":"ok","wikiTopic":"校园卡"}
+

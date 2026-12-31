@@ -13,8 +13,9 @@ if [[ "${USE_GHCR:-0}" != 1 && -n "${MIRROR_REGISTRY:-}" && -n "${MIRROR_NAMESPA
   DEFAULT_IMAGE="${MIRROR_REGISTRY}/${MIRROR_NAMESPACE}/xauat_data_ai:latest"
 fi
 export IMAGE="${IMAGE:-${1:-$DEFAULT_IMAGE}}"
-export APP_PORT="${APP_PORT:-8080}"
-export APP_BIND="${APP_BIND:-127.0.0.1}"
+export APP_PORT="${APP_PORT:-8082}"
+export NETWORK_NAME="${NETWORK_NAME:-xauat-net}"
+
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-xauat_data_ai}"
 READY_TIMEOUT="${READY_TIMEOUT:-60}"
 
@@ -36,6 +37,11 @@ if [[ "${COMPOSE_TLS:-0}" == 1 ]]; then
   compose+=(-f docker-compose.tls.yml)
 fi
 "${compose[@]}" config --quiet
+
+# 与 EduApi 使用同一个外部网络，允许任一服务先部署。
+if ! docker network inspect "$NETWORK_NAME" >/dev/null 2>&1; then
+  docker network create --driver bridge "$NETWORK_NAME" >/dev/null
+fi
 
 previous_image=""
 take_over=0
@@ -74,11 +80,7 @@ echo "==> 启动容器（project=${COMPOSE_PROJECT_NAME}）"
 
 # scratch 镜像没有 shell/curl，探针在宿主机运行；只读取 TLS 配置，不输出凭据。
 tls_cert="$(docker container inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" | sed -n 's/^TLS_CERT_FILE=//p')"
-probe_host="$APP_BIND"
-case "$probe_host" in
-  0.0.0.0) probe_host=127.0.0.1 ;;
-  '::'|'[::]') probe_host='[::1]' ;;
-esac
+probe_host=127.0.0.1
 scheme=http
 probe=(curl --fail --silent --output /dev/null --noproxy '*' --connect-timeout 1 --max-time 2)
 if [[ -n "$tls_cert" ]]; then
@@ -105,6 +107,6 @@ else
   echo "==> 部署完成：${IMAGE}（${scheme}://${probe_host}:${APP_PORT}）"
 fi
 if [[ -n "$previous_image" ]]; then
-  echo "回滚（沿用本次端口、TLS 等部署参数）：$0 $rollback_image"
+  echo "回滚（沿用本次网络、端口、TLS 等部署参数）：$0 $rollback_image"
 fi
 (( ready ))

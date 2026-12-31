@@ -1,0 +1,6 @@
+event: text
+data: {"text":"请在光序重新登录教务后再查询考试。"}
+
+event: done
+data: {"code":"login_required"}
+
