@@ -8,22 +8,29 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-
 	"time"
 )
 
 const maxUpstreamBody = 1 << 20
 
 type eduClient struct {
-	endpoint, service string
-	http              *http.Client
-	logger            *slog.Logger
+	baseURL, service string
+	http             *http.Client
+	logger           *slog.Logger
 }
 
-func (e *eduClient) Exams(ctx context.Context, grant string) (_ []exam, err error) {
-	start := time.Now()
-	defer func() { logTool(e.logger, "get_exam_arrangements", start, err) }()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.endpoint, nil)
+type eduResponse[T any] struct {
+	Code  *int
+	Total *int
+	Data  []T
+}
+
+// Only registered tools supply a resource path. User and model input never select a URL.
+func eduList[T any](ctx context.Context, e *eduClient, path, grant string) ([]T, error) {
+	if grant == "" || e.service == "" {
+		return nil, errUpstream
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+path, nil)
 	if err != nil {
 		return nil, errUpstream
 	}
@@ -34,25 +41,32 @@ func (e *eduClient) Exams(ctx context.Context, grant string) (_ []exam, err erro
 		return nil, errUpstream
 	}
 	defer res.Body.Close()
-	var body struct {
-		Exams []exam `json:"exams"`
-		Code  string `json:"code"`
-	}
-	if decodeJSON(res.Body, &body, false) != nil {
+	var body eduResponse[T]
+	if decodeJSON(res.Body, &body, false) != nil || body.Code == nil {
 		return nil, errUpstream
 	}
-	if res.StatusCode == 401 && body.Code == "school_session_expired" {
+	if res.StatusCode == http.StatusUnauthorized && *body.Code == 20001 {
 		return nil, errLoginRequired
 	}
-	if res.StatusCode != 200 || body.Exams == nil || body.Code != "" {
+	if res.StatusCode != http.StatusOK || *body.Code != 0 || body.Data == nil || body.Total == nil || *body.Total != len(body.Data) {
 		return nil, errUpstream
 	}
-	for _, item := range body.Exams {
+	return body.Data, nil
+}
+
+func (e *eduClient) Exams(ctx context.Context, grant string) (_ []exam, err error) {
+	start := time.Now()
+	defer func() { logTool(e.logger, "get_exam_arrangements", start, err) }()
+	items, err := eduList[exam](ctx, e, "/exam", grant)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
 		if !validText(item.Name, 256) || !validText(item.Location, 256) || len(item.Time) != 22 || item.Time[10] != ' ' || item.Time[16] != '-' {
 			return nil, errUpstream
 		}
 	}
-	return body.Exams, nil
+	return items, nil
 }
 
 type luckyWikiClient struct {

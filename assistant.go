@@ -106,51 +106,34 @@ func (a *assistant) respond(ctx context.Context, input chatInput, grant string, 
 	if err != nil {
 		return reply{Code: "model_unavailable", Text: "校园助手暂时无法理解问题，请稍后重试。"}
 	}
-	switch task.Intent {
-	case "next_exam":
-		return a.nextExam(ctx, grant, access, secrets)
-	case "wiki":
-		query := cleanInput(task.Query, secrets)
-		if !validText(query, 64) {
-			return unavailableWiki()
-		}
-		return a.answerWiki(ctx, message, query, secrets)
-	case "unsupported":
-		return reply{Code: "unsupported", Text: "我目前可以查询下一场考试和校园办事资料。试试“我下一场考试是什么时候”或“校园卡丢了怎么补办”。"}
-	default:
-		return reply{Code: "model_unavailable", Text: "校园助手暂时无法理解问题，请稍后重试。"}
-	}
+	return a.dispatch(ctx, task, message, grant, access, secrets)
 }
 
-func (a *assistant) nextExam(ctx context.Context, grant string, access string, secrets []string) reply {
-	unavailable := reply{Code: "exam_unavailable", Text: "暂时无法查询考试安排，请稍后重试。"}
-	login := reply{Code: "login_required", Text: "请在光序重新登录教务后再查询考试。"}
-	if access == "exam_unavailable" {
-		return unavailable
-	}
-	if access == "exam_disabled" {
-		return reply{Code: "exam_disabled", Text: "当前登录类型暂未开放考试查询。"}
-	}
-	if grant == "" {
-		return login
-	}
+func examUnavailable() reply {
+	return reply{Code: "exam_unavailable", Text: "暂时无法查询考试安排，请稍后重试。"}
+}
+func examLoginRequired() reply {
+	return reply{Code: "login_required", Text: "请在光序重新登录教务后再查询考试。"}
+}
+
+func (a *assistant) nextExam(ctx context.Context, grant string, secrets []string) reply {
 	items, err := a.exams.Exams(ctx, grant)
 	if errors.Is(err, errLoginRequired) {
-		return login
+		return examLoginRequired()
 	}
 	if err != nil {
-		return unavailable
+		return examUnavailable()
 	}
 	next, err := selectExam(items, a.now())
 	if err != nil {
-		return unavailable
+		return examUnavailable()
 	}
 	if next == nil {
 		return reply{Code: "no_upcoming_exam", Text: "教务系统目前没有尚未开始的考试。"}
 	}
 	for _, field := range []string{next.Name, next.Time, next.Location} {
 		if !validText(field, 256) || containsSecret(field, secrets) {
-			return unavailable
+			return examUnavailable()
 		}
 	}
 	return reply{

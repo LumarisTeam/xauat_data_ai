@@ -21,7 +21,7 @@ import (
 const (
 	defaultWikiOrigin = "https://baike.xauat.site"
 	internalChatHost  = "xauat-data-ai:8080"
-	internalExamsURL  = "http://xauat-eduapi:8080/v1/internal/assistant/exams"
+	eduAPIHostPath    = "xauat-eduapi:8080/v1"
 )
 
 type config struct {
@@ -30,7 +30,7 @@ type config struct {
 	service                           string
 	timeout                           time.Duration
 	concurrency                       int
-	eduURL, callbackKey               string
+	callbackKey                       string
 	wikiMCPURL, wikiToken, wikiOrigin string
 	modelURL, modelKey, model         string
 }
@@ -77,10 +77,9 @@ func loadConfig(get func(string) string) (config, error) {
 	switch get("ALLOW_INTERNAL_HTTP") {
 	case "true":
 		c.internalHTTP = true
-		if c.cert != "" || get("EDU_EXAMS_URL") != internalExamsURL {
-			return c, errors.New("internal HTTP requires the exact xauat-eduapi callback URL and no TLS files")
+		if c.cert != "" {
+			return c, errors.New("internal HTTP requires no TLS files")
 		}
-		c.eduURL = internalExamsURL
 	case "", "false":
 		if c.cert == "" {
 			return c, errors.New("live requires TLS unless ALLOW_INTERNAL_HTTP=true")
@@ -89,14 +88,9 @@ func loadConfig(get func(string) string) (config, error) {
 		return c, errors.New("ALLOW_INTERNAL_HTTP must be true or false")
 	}
 
-	for _, name := range []string{"EDU_EXAMS_URL", "WIKI_MCP_URL", "WIKI_ORIGIN", "MODEL_BASE_URL"} {
-		if name == "EDU_EXAMS_URL" && c.internalHTTP {
-			continue
-		}
+	for _, name := range []string{"WIKI_MCP_URL", "WIKI_ORIGIN", "MODEL_BASE_URL"} {
 		var value string
 		switch name {
-		case "EDU_EXAMS_URL":
-			value = get(name)
 		case "WIKI_MCP_URL":
 			value = valueOr(get(name), defaultWikiOrigin+"/api/mcp")
 		case "WIKI_ORIGIN":
@@ -110,11 +104,6 @@ func loadConfig(get func(string) string) (config, error) {
 			return c, fmt.Errorf("%s must be an HTTPS URL without credentials, query or fragment", name)
 		}
 		switch name {
-		case "EDU_EXAMS_URL":
-			if parsed.Path != "/v1/internal/assistant/exams" {
-				return c, errors.New("invalid EDU_EXAMS_URL path")
-			}
-			c.eduURL = parsed.String()
 		case "WIKI_MCP_URL":
 			c.wikiMCPURL = parsed.String()
 		case "WIKI_ORIGIN":
@@ -156,11 +145,13 @@ func (c config) server(logger *slog.Logger) *chatServer {
 		a.secrets = []string{c.service, c.callbackKey, c.wikiToken, c.modelKey}
 		a.model = &openAIModel{endpoint: c.modelURL, name: c.model, http: upstreamHTTP(c.modelKey, 8*time.Second)}
 		callback := upstreamHTTP("", 8*time.Second)
+		// Keep both service credentials and the one-use grant off system proxies.
+		callback.Transport = upstreamTransport{base: &http.Transport{Proxy: nil}}
+		scheme := "https"
 		if c.internalHTTP {
-			// Never send the grant or callback key through HTTP_PROXY.
-			callback.Transport = upstreamTransport{base: &http.Transport{Proxy: nil}}
+			scheme = "http"
 		}
-		a.exams = &eduClient{endpoint: c.eduURL, service: c.callbackKey, http: callback, logger: logger}
+		a.exams = &eduClient{baseURL: scheme + "://" + eduAPIHostPath, service: c.callbackKey, http: callback, logger: logger}
 		a.wiki = &luckyWikiClient{endpoint: c.wikiMCPURL, http: upstreamHTTP(c.wikiToken, 5*time.Second), logger: logger}
 	}
 	return &chatServer{assistant: a, sample: c.sample, internalHTTP: c.internalHTTP, service: c.service, timeout: c.timeout, inFlight: make(chan struct{}, c.concurrency)}

@@ -138,7 +138,7 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 	var toolCalls atomic.Int32
 	lum := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		toolCalls.Add(1)
-		if r.Method != "GET" || r.URL.RequestURI() != "/v1/internal/assistant/exams" || r.Header.Get("X-Assistant-Service") != callbackKey || r.Header.Get("Cookie") != "" {
+		if r.Method != "GET" || r.URL.RequestURI() != "/v1/exam" || r.Header.Get("X-Assistant-Service") != callbackKey || r.Header.Get("Cookie") != "" {
 			t.Error("bad callback")
 		}
 		var name, loc string
@@ -148,16 +148,16 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 		case "Bearer " + grantB:
 			name, loc = "学生 B 的英语", "B202"
 		case "Bearer expired":
-			writeError(w, 401, "school_session_expired")
+			writeJSON(w, 401, map[string]any{"code": 20001})
 			return
 		case "Bearer empty":
-			writeJSON(w, 200, map[string]any{"exams": []exam{}})
+			writeJSON(w, 200, map[string]any{"code": 0, "total": 0, "data": []exam{}})
 			return
 		default:
 			writeError(w, 401, "invalid_grant")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"exams": []exam{{Name: name, Location: loc, Time: "2026-11-24 10:00-11:00"}}})
+		writeJSON(w, 200, map[string]any{"code": 0, "total": 1, "data": []exam{{Name: name, Location: loc, Time: "2026-11-24 10:00-11:00"}}})
 	}))
 	defer lum.Close()
 
@@ -273,7 +273,7 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 	s := &chatServer{
 		assistant: &assistant{
 			model: &openAIModel{endpoint: model.URL + "/v1/chat/completions", name: "test-model", http: upstreamHTTP(modelKey, time.Second)},
-			exams: &eduClient{endpoint: lum.URL + "/v1/internal/assistant/exams", service: callbackKey, http: upstreamHTTP("", time.Second), logger: logger},
+			exams: &eduClient{baseURL: lum.URL + "/v1", service: callbackKey, http: upstreamHTTP("", time.Second), logger: logger},
 			wiki:  &luckyWikiClient{endpoint: wiki.URL + "/api/mcp", http: upstreamHTTP(wikiKey, time.Second), logger: logger},
 			now:   fixedTime, wikiBase: defaultWikiOrigin, secrets: []string{modelKey, wikiKey, callbackKey},
 		},
@@ -575,8 +575,8 @@ func TestServiceAccessBoundary(t *testing.T) {
 }
 
 func TestInternalHTTPRequiresExactPairAndCredentials(t *testing.T) {
-	const callback = "http://xauat-eduapi:8080/v1/internal/assistant/exams"
-	env := map[string]string{"APP_MODE": "live", "EDU_EXAMS_URL": callback, "MODEL_BASE_URL": "https://model.example/v1", "MODEL_NAME": "fixture", "MODEL_API_KEY": "model", "WIKI_MCP_TOKEN": "wiki", "CHAT_SERVICE_KEY": "inbound", "CALLBACK_SERVICE_KEY": "outbound"}
+	const callback = "http://xauat-eduapi:8080/v1/exam"
+	env := map[string]string{"APP_MODE": "live", "MODEL_BASE_URL": "https://model.example/v1", "MODEL_NAME": "fixture", "MODEL_API_KEY": "model", "WIKI_MCP_TOKEN": "wiki", "CHAT_SERVICE_KEY": "inbound", "CALLBACK_SERVICE_KEY": "outbound"}
 	get := func(key string) string { return env[key] }
 	if _, err := loadConfig(get); err == nil {
 		t.Fatal("missing opt-in")
@@ -587,11 +587,6 @@ func TestInternalHTTPRequiresExactPairAndCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []struct{ key, value string }{
-		{"EDU_EXAMS_URL", callback + "?"}, {"EDU_EXAMS_URL", callback + "#"},
-		{"EDU_EXAMS_URL", strings.Replace(callback, "8080", "8082", 1)},
-		{"EDU_EXAMS_URL", strings.Replace(callback, "xauat-eduapi", "xauat-eduapi.example", 1)},
-		{"EDU_EXAMS_URL", strings.Replace(callback, "xauat-eduapi", "user@xauat-eduapi", 1)},
-		{"EDU_EXAMS_URL", callback + "/other"}, {"EDU_EXAMS_URL", "https://edu.example/v1/internal/assistant/exams"},
 		{"MODEL_BASE_URL", "http://model.example/v1"}, {"WIKI_MCP_URL", "http://baike.xauat.site/api/mcp"},
 		{"CALLBACK_SERVICE_KEY", "inbound"}, {"ALLOW_INTERNAL_HTTP", "typo"},
 	} {
@@ -603,6 +598,9 @@ func TestInternalHTTPRequiresExactPairAndCredentials(t *testing.T) {
 		env[bad.key] = previous
 	}
 	s := cfg.server(slog.New(slog.DiscardHandler))
+	if got := s.assistant.exams.(*eduClient).baseURL + "/exam"; got != callback {
+		t.Fatalf("unexpected route %s", got)
+	}
 	s.assistant.model = sampleData{now: fixedTime}
 	for _, tc := range []struct {
 		host, service string
@@ -617,6 +615,51 @@ func TestInternalHTTPRequiresExactPairAndCredentials(t *testing.T) {
 		s.routes().ServeHTTP(w, r)
 		if w.Code != tc.status {
 			t.Errorf("status %d, want %d", w.Code, tc.status)
+		}
+	}
+}
+
+func TestExamRESTRejectsIncompleteOrFailedResponses(t *testing.T) {
+	for _, body := range []string{
+		`{"code":0,"total":1,"data":[]}`,
+		`{"code":0,"total":0,"data":null}`,
+		`{"code":0,"data":[]}`,
+		`{"total":0,"data":[]}`,
+		`{"code":30001,"total":0,"data":[]}`,
+		`{"code":0,"total":1,"data":[{"name":"Math"}]}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, body)
+		}))
+		client := eduClient{baseURL: server.URL + "/v1", service: "fixture", http: server.Client(), logger: slog.New(slog.DiscardHandler)}
+		_, err := client.Exams(context.Background(), "fixture")
+		server.Close()
+		if err != errUpstream {
+			t.Errorf("accepted %s", body)
+		}
+	}
+}
+
+func TestAgentToolsEnforceRegistrationAndAccess(t *testing.T) {
+	seen := map[string]bool{}
+	for _, tool := range agentTools {
+		if seen[tool.intent] || tool.intent == "" || !strings.Contains(classificationPrompt(), tool.intent) ||
+			(tool.public != nil) == (tool.personal != nil) || (tool.scope != "") != (tool.personal != nil) {
+			t.Fatalf("invalid registration %q", tool.intent)
+		}
+		seen[tool.intent] = true
+	}
+	// No providers are installed. Any unexpected tool invocation fails the test.
+	a := assistant{}
+	for _, tc := range []struct{ intent, access, want string }{
+		{"scores", "granted", "model_unavailable"},
+		{"/v1/exam", "granted", "model_unavailable"},
+		{"next_exam", "exam_disabled", "exam_disabled"},
+		{"next_exam", "login_required", "login_required"},
+	} {
+		out := a.dispatch(context.Background(), classification{Intent: tc.intent}, "", "fixture", tc.access, nil)
+		if out.Code != tc.want {
+			t.Errorf("%s: got %s", tc.intent, out.Code)
 		}
 	}
 }

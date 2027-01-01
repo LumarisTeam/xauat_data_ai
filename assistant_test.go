@@ -61,7 +61,6 @@ func TestLiveRequiresTLS(t *testing.T) {
 		"MODEL_NAME": "test-model", "MODEL_BASE_URL": "https://model.example/v1",
 	}
 	get := func(key string) string { return env[key] }
-	env["EDU_EXAMS_URL"] = "https://edu.example/v1/internal/assistant/exams"
 	env["CHAT_SERVICE_KEY"] = "chat"
 	env["CALLBACK_SERVICE_KEY"] = "callback"
 	if _, err := loadConfig(get); err == nil {
