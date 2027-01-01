@@ -72,7 +72,7 @@ func TestSampleChat(t *testing.T) {
 		{"校园卡丢了怎么补办", "", "", "ok", "wiki_source_card", "http://127.0.0.1:8080/zh/wiki/"},
 		{"需要去哪里呢", "校园卡", "", "ok", "wiki_source_card", "样例服务窗口"},
 		{"我下一场考试是什么时候", "", "sample-expired", "login_required", "", "重新登录"},
-		{"我下一场考试是什么时候", "", "", "login_required", "", "重新登录"},
+		{"我下一场考试是什么时候", "", "", "login_required", "", "授权本次对话"},
 		{"我下一场考试是什么时候", "", "sample-empty", "no_upcoming_exam", "", "没有尚未开始"},
 		{"我下一场考试是什么时候", "", "sample-error", "exam_unavailable", "", "暂时无法"},
 		{"校园停车怎么办理", "", "", "wiki_not_found", "", "暂未找到"},
@@ -660,6 +660,32 @@ func TestAgentToolsEnforceRegistrationAndAccess(t *testing.T) {
 		out := a.dispatch(context.Background(), classification{Intent: tc.intent}, "", "fixture", tc.access, nil)
 		if out.Code != tc.want {
 			t.Errorf("%s: got %s", tc.intent, out.Code)
+		}
+	}
+}
+
+func TestExamDiagnosticsExcludeResponseAndCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		stage  string
+	}{{403, "http"}, {503, "http"}, {200, "response"}} {
+		var logs bytes.Buffer
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			io.WriteString(w, "sensitive-body")
+		}))
+		client := eduClient{baseURL: server.URL + "/v1", service: "fixture-service", http: server.Client(), logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+		_, err := client.Exams(context.Background(), "fixture-grant")
+		server.Close()
+		var entry struct {
+			Status int    `json:"http_status"`
+			Stage  string `json:"stage"`
+		}
+		if err == nil || json.Unmarshal(logs.Bytes(), &entry) != nil || entry.Status != tc.status || entry.Stage != tc.stage {
+			t.Fatal("missing diagnostic category")
+		}
+		if strings.Contains(logs.String(), "fixture") || strings.Contains(logs.String(), "sensitive-body") {
+			t.Fatal("unexpected diagnostic payload")
 		}
 	}
 }

@@ -51,7 +51,7 @@ func (a *assistant) dispatch(ctx context.Context, task classification, message, 
 				return tool.personal(a, ctx, grant, secrets)
 			}
 		}
-		return examLoginRequired()
+		return reply{Code: "login_required", Text: "查询考试需要登录教务，并授权本次对话使用登录状态。"}
 	}
 	if task.Intent == "unsupported" {
 		return reply{Code: "unsupported", Text: "我目前可以查询下一场考试和校园办事资料。试试“我下一场考试是什么时候”或“校园卡丢了怎么补办”。"}

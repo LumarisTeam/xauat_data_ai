@@ -26,7 +26,7 @@ type eduResponse[T any] struct {
 }
 
 // Only registered tools supply a resource path. User and model input never select a URL.
-func eduList[T any](ctx context.Context, e *eduClient, path, grant string) ([]T, error) {
+func eduList[T any](ctx context.Context, e *eduClient, path, grant string, status *int) ([]T, error) {
 	if grant == "" || e.service == "" {
 		return nil, errUpstream
 	}
@@ -41,6 +41,7 @@ func eduList[T any](ctx context.Context, e *eduClient, path, grant string) ([]T,
 		return nil, errUpstream
 	}
 	defer res.Body.Close()
+	*status = res.StatusCode
 	var body eduResponse[T]
 	if decodeJSON(res.Body, &body, false) != nil || body.Code == nil {
 		return nil, errUpstream
@@ -56,11 +57,26 @@ func eduList[T any](ctx context.Context, e *eduClient, path, grant string) ([]T,
 
 func (e *eduClient) Exams(ctx context.Context, grant string) (_ []exam, err error) {
 	start := time.Now()
-	defer func() { logTool(e.logger, "get_exam_arrangements", start, err) }()
-	items, err := eduList[exam](ctx, e, "/exam", grant)
+	var status int
+	stage := "request"
+	defer func() {
+		logger := e.logger
+		if err != nil {
+			if status != 0 && status != http.StatusOK {
+				stage = "http"
+			}
+			logger = logger.With("http_status", status, "stage", stage)
+		}
+		logTool(logger, "get_exam_arrangements", start, err)
+	}()
+	items, err := eduList[exam](ctx, e, "/exam", grant, &status)
+	if status == http.StatusOK {
+		stage = "response"
+	}
 	if err != nil {
 		return nil, err
 	}
+	stage = "exam_fields"
 	for _, item := range items {
 		if !validText(item.Name, 256) || !validText(item.Location, 256) || len(item.Time) != 22 || item.Time[10] != ' ' || item.Time[16] != '-' {
 			return nil, errUpstream
