@@ -85,11 +85,11 @@ HTTP 校验错误返回 `{"code":"…"}`。400 表示 `invalid_request` 或 `sec
 
 ### 内部授权与验收
 
-升级前关闭 `Assistant__Undergraduate` 并等待在途请求结束。从 Go 环境中删除旧考试地址配置，先更新 Go，再更新 EduApi。确认两个容器位于同一个 `xauat-net`，先验收百科，再在隔离环境开启本科查询。旧版与新版考试协议不兼容，回滚时关闭本科查询并成对恢复镜像及对应配置。
+升级前关闭 `ASSISTANT_UNDERGRADUATE` 并等待在途请求结束。从 Go 环境中删除旧考试地址配置，先更新 Go，再更新 EduApi。确认两个容器位于同一个 `xauat-net`，先验收百科，再在隔离环境开启本科查询。旧版与新版考试协议不兼容，回滚时关闭本科查询并成对恢复镜像及对应配置。
 
 `tools.go` 统一登记意图、模型说明、权限与处理函数。百科仅接收脱敏输入，考试要求 `exams:read`。新增个人工具需同时扩展 EduApi 的授权签发、端点权限和字段裁剪。REST 列表必须满足 `code=0` 且 `total` 等于 `data` 数组长度。
 
-同机将两个容器加入同一外部桥接网络 `xauat-net`。Go 配置 `ALLOW_INTERNAL_HTTP=true`，EduApi 配置 `Assistant__AllowInternalHttp=true` 和 `Assistant__ChatUrl=http://xauat-data-ai:8080/v1/chat`。Go 内置 `GET http://xauat-eduapi:8080/v1/exam`，无需配置教务基础地址或逐项接口地址。Docker 别名必须解析到签发 Grant 的同一实例。无需配置证书或 COMPOSE_TLS。两端都不通过系统代理发送内部凭据。
+同机将两个容器加入同一外部桥接网络 `xauat-net`。Go 配置 `ALLOW_INTERNAL_HTTP=true`，EduApi 配置 `ASSISTANT_ALLOW_INTERNAL_HTTP=true` 和 `ASSISTANT_CHAT_URL=http://xauat-data-ai:8080/v1/chat`。Go 内置 `GET http://xauat-eduapi:8080/v1/exam`，无需配置教务基础地址或逐项接口地址。Docker 别名必须解析到签发 Grant 的同一实例。无需配置证书或 COMPOSE_TLS。两端都不通过系统代理发送内部凭据。
 
 HTTP 不加密服务密钥、一次性授权、问题和考试数据。只允许可信容器加入网络，禁止公网反代 Go。公网网关拒绝带 `X-Assistant-Service` 的请求，保留 App 的普通 `GET /v1/exam`。限制宿主机 EduApi 端口的直接访问。生产客户端 POST /v1/assistant/chat 到 EduApi。EduApi 向 Go 发送 X-Assistant-Service 和 X-Assistant-Access（granted、login_required、exam_disabled 或 exam_unavailable）。只有 granted 附带 Bearer 一次性 Grant。考试分支仅发送回调服务凭据和 Bearer Grant，不传 Cookie 或学号。仅 HTTP 401 且业务码为 20001 时提示登录。关闭代理缓冲、请求及响应正文和认证头日志。每个 EduApi 副本配独立 Go 实例，回调禁止经随机负载均衡。
 
@@ -161,7 +161,7 @@ APP_PORT=18080 ./build_from_ghcr.sh
 
 脚本会为旧镜像保留本地回滚标签并输出回滚命令，因此即使先前使用 `latest` 也能找回原镜像。回滚时沿用发布时的 `APP_PORT`、`COMPOSE_TLS` 等参数；这只回滚镜像，应用配置和证书由服务器单独管理。就绪检查失败时脚本输出日志、返回非零状态，并提供旧镜像回滚命令。
 
-跨主机或不可信网络需切回 TLS。两端内网 HTTP 开关都设为 false，EduApi 的 ChatUrl 换成 HTTPS。TLS 模式下 Go 固定访问 `https://xauat-eduapi:8080/v1/exam`，配对端需直接提供 HTTPS，证书须覆盖该主机名且受 Go 容器信任。启用 Go 服务端 TLS 时，把证书放入 `deploy/certs/` 并确保 UID `65532` 可读取，在 `deploy/.env` 中设置以下路径，再叠加 TLS 配置：
+跨主机或不可信网络需切回 TLS。两端内网 HTTP 开关都设为 false，EduApi 的 `ASSISTANT_CHAT_URL` 换成 HTTPS。TLS 模式下 Go 固定访问 `https://xauat-eduapi:8080/v1/exam`，配对端需直接提供 HTTPS，证书须覆盖该主机名且受 Go 容器信任。启用 Go 服务端 TLS 时，把证书放入 `deploy/certs/` 并确保 UID `65532` 可读取，在 `deploy/.env` 中设置以下路径，再叠加 TLS 配置：
 
 ~~~dotenv
 TLS_CERT_FILE=/run/tls/fullchain.pem
