@@ -21,7 +21,7 @@ import (
 func sampleServer() *chatServer {
 	sample := sampleData{now: fixedTime}
 	return &chatServer{
-		assistant: &assistant{model: sample, exams: sample, wiki: sample, now: fixedTime, wikiBase: "http://127.0.0.1:8080"},
+		assistant: &assistant{model: sample, edu: sample, wiki: sample, now: fixedTime, wikiBase: "http://127.0.0.1:8080"},
 		sample:    true, timeout: time.Second, inFlight: make(chan struct{}, 2),
 	}
 }
@@ -76,6 +76,18 @@ func TestSampleChat(t *testing.T) {
 		{"我下一场考试是什么时候", "", "sample-empty", "no_upcoming_exam", "", "没有尚未开始"},
 		{"我下一场考试是什么时候", "", "sample-error", "exam_unavailable", "", "暂时无法"},
 		{"校园停车怎么办理", "", "", "wiki_not_found", "", "暂未找到"},
+		{"今天课表", "", "sample-session", "ok", "schedule_card", "A101"},
+		{"成绩", "", "sample-session", "ok", "scores_card", "90"},
+		{"绩点", "", "sample-session", "ok", "gpa_card", "4.00"},
+		{"培养方案", "", "sample-session", "ok", "program_card", "第一学期"},
+		{"草堂今天第1-2节有哪些空教室？", "", "sample-session", "ok", "classroom_card", "40 座"},
+		{"校车", "", "", "ok", "bus_card", "08:00"},
+		{"校园地图", "", "", "ok", "campus_map_card", "图书馆"},
+		{"成绩", "", "", "login_required", "", "授权"},
+		{"成绩", "", "sample-expired", "login_required", "", "重新登录"},
+		{"成绩", "", "sample-error", "academic_unavailable", "", "暂时无法"},
+		{"成绩", "", "sample-empty", "no_results", "", "暂无"},
+		{"空教室", "", "sample-session", "clarify", "", "校区"},
 		{"帮我写诗", "", "", "unsupported", "", "校园办事资料"},
 	}
 	for _, tc := range tests {
@@ -273,7 +285,7 @@ func TestLiveAdaptersThroughChat(t *testing.T) {
 	s := &chatServer{
 		assistant: &assistant{
 			model: &openAIModel{endpoint: model.URL + "/v1/chat/completions", name: "test-model", http: upstreamHTTP(modelKey, time.Second)},
-			exams: &eduClient{baseURL: lum.URL + "/v1", service: callbackKey, http: upstreamHTTP("", time.Second), logger: logger},
+			edu:   &eduClient{baseURL: lum.URL + "/v1", service: callbackKey, http: upstreamHTTP("", time.Second), logger: logger},
 			wiki:  &luckyWikiClient{endpoint: wiki.URL + "/api/mcp", http: upstreamHTTP(wikiKey, time.Second), logger: logger},
 			now:   fixedTime, wikiBase: defaultWikiOrigin, secrets: []string{modelKey, wikiKey, callbackKey},
 		},
@@ -598,7 +610,7 @@ func TestInternalHTTPRequiresExactPairAndCredentials(t *testing.T) {
 		env[bad.key] = previous
 	}
 	s := cfg.server(slog.New(slog.DiscardHandler))
-	if got := s.assistant.exams.(*eduClient).baseURL + "/exam"; got != callback {
+	if got := s.assistant.edu.(*eduClient).baseURL + "/exam"; got != callback {
 		t.Fatalf("unexpected route %s", got)
 	}
 	s.assistant.model = sampleData{now: fixedTime}
@@ -652,7 +664,7 @@ func TestAgentToolsEnforceRegistrationAndAccess(t *testing.T) {
 	// No providers are installed. Any unexpected tool invocation fails the test.
 	a := assistant{}
 	for _, tc := range []struct{ intent, access, want string }{
-		{"scores", "granted", "model_unavailable"},
+		{"unregistered_scores", "granted", "model_unavailable"},
 		{"/v1/exam", "granted", "model_unavailable"},
 		{"next_exam", "exam_disabled", "exam_disabled"},
 		{"next_exam", "login_required", "login_required"},

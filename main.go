@@ -140,18 +140,18 @@ func (c config) server(logger *slog.Logger) *chatServer {
 	a := &assistant{now: time.Now, wikiBase: c.wikiOrigin}
 	if c.sample {
 		sample := sampleData{now: a.now}
-		a.model, a.exams, a.wiki = sample, sample, sample
+		a.model, a.edu, a.wiki = sample, sample, sample
 	} else {
 		a.secrets = []string{c.service, c.callbackKey, c.wikiToken, c.modelKey}
 		a.model = &openAIModel{endpoint: c.modelURL, name: c.model, http: upstreamHTTP(c.modelKey, 8*time.Second)}
-		callback := upstreamHTTP("", 8*time.Second)
+		callback := upstreamHTTP("", 12*time.Second)
 		// Keep both service credentials and the one-use grant off system proxies.
 		callback.Transport = upstreamTransport{base: &http.Transport{Proxy: nil}}
 		scheme := "https"
 		if c.internalHTTP {
 			scheme = "http"
 		}
-		a.exams = &eduClient{baseURL: scheme + "://" + eduAPIHostPath, service: c.callbackKey, http: callback, logger: logger}
+		a.edu = &eduClient{baseURL: scheme + "://" + eduAPIHostPath, service: c.callbackKey, http: callback, logger: logger}
 		a.wiki = &luckyWikiClient{endpoint: c.wikiMCPURL, http: upstreamHTTP(c.wikiToken, 5*time.Second), logger: logger}
 	}
 	return &chatServer{assistant: a, sample: c.sample, internalHTTP: c.internalHTTP, service: c.service, timeout: c.timeout, inFlight: make(chan struct{}, c.concurrency)}

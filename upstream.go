@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -27,15 +28,18 @@ type eduResponse[T any] struct {
 
 // Only registered tools supply a resource path. User and model input never select a URL.
 func eduList[T any](ctx context.Context, e *eduClient, path, grant string, status *int) ([]T, error) {
-	if grant == "" || e.service == "" {
+	public := path == "/map" || strings.HasPrefix(path, "/bus/NewData/")
+	if !public && (grant == "" || e.service == "") {
 		return nil, errUpstream
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+path, nil)
 	if err != nil {
 		return nil, errUpstream
 	}
-	req.Header.Set("Authorization", "Bearer "+grant)
-	req.Header.Set("X-Assistant-Service", e.service)
+	if !public {
+		req.Header.Set("Authorization", "Bearer "+grant)
+		req.Header.Set("X-Assistant-Service", e.service)
+	}
 	res, err := e.http.Do(req)
 	if err != nil {
 		return nil, errUpstream

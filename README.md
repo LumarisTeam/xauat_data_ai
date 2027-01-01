@@ -1,6 +1,6 @@
 # 光序校园助手后端
 
-面向西安建筑科技大学，查询下一场个人考试和公开校园百科。服务按请求处理对话和教务数据。
+面向西安建筑科技大学，支持考试、课表、成绩、绩点、培养方案、空教室、校车、校园地图和校园百科。服务按请求处理对话和教务数据。
 
 ## 本地联调
 
@@ -47,12 +47,29 @@ curl -sSN http://127.0.0.1:8080/v1/chat \
 
 联调组件 `version` 为 `1`。`exam_card` 的 `data` 包含 `name`、`time`、`location`。`wiki_source_card` 的 `data` 包含 `title`、`summary`、`url`。Flutter 遇到未知版本或组件时可以直接展示同一回复的 `text`。客户端负责本地 A2UI 映射。
 
+以下七类卡片也使用版本 1。每张卡片的 `data` 包含 `heading` 和 `rows`，每行有 `title` 和 `detail`。卡片最多预览 10 条，截断时标出总量。App 使用本地固定路由打开完整功能。查询结果由 Go 直接组装，不传给模型。
+
+| 联调提问 | 组件 | EduApi GET 路由 |
+| --- | --- | --- |
+| 今天课表 | schedule_card | /v1/assistant/data/courses |
+| 我的成绩 | scores_card | /v1/assistant/data/scores |
+| 累计绩点 | gpa_card | /v1/assistant/data/scores |
+| 培养方案 | program_card | /v1/assistant/data/program |
+| 草堂今天第1-2节有哪些空教室 | classroom_card | /v1/assistant/data/rooms/{campus}/{date}/{first}/{last} |
+| 明天校车 | bus_card | /v1/bus/NewData/{date} |
+| 校园地图 | campus_map_card | /v1/map |
+
+前五项在样例模式使用 `sample-session`。线上本科用户同意后，App 在带教务登录态的聊天请求中加入 `X-Assistant-Consent: academic-v1`。EduApi 按请求签发一次性授权，只允许读取其中一项或考试。缺此头的旧客户端仍仅允许考试。校车和地图回调不带服务密钥或授权。部署时先更新 EduApi，再更新 Go 和 App。日期按北京时间，空教室需提供校区和节次。绩点按光序 ScoreList 规则估算。
+
 可用 [考试 SSE 样例](examples/next-exam.sse) 和 [百科 SSE 样例](examples/wiki-source.sse) 验证解析器。
 
 | `done.code` | 含义 |
 | --- | --- |
-| `ok` | 已返回考试或百科来源。 |
+| `ok` | 已返回结果。 |
 | `login_required` | 进入光序现有教务登录流程。 |
+| `no_results` | 没有符合条件的记录。 |
+| `clarify` / `invalid_date` | 需要补充校区和节次或更正日期。 |
+| `academic_disabled` / `academic_unavailable` | 登录类型未开放或数据暂时不可用。 |
 | `no_upcoming_exam` | 教务返回的安排中没有尚未开始的考试。 |
 | `exam_unavailable` | 考试数据暂时无法获取、解析或验证。 |
 | `exam_disabled` | 个人查询或当前登录类型尚未开启。 |
@@ -85,13 +102,13 @@ HTTP 校验错误返回 `{"code":"…"}`。400 表示 `invalid_request` 或 `sec
 
 ### 内部授权与验收
 
-升级前关闭 `ASSISTANT_UNDERGRADUATE` 并等待在途请求结束。从 Go 环境中删除旧考试地址配置，先更新 Go，再更新 EduApi。确认两个容器位于同一个 `xauat-net`，先验收百科，再在隔离环境开启本科查询。旧版与新版考试协议不兼容，回滚时关闭本科查询并成对恢复镜像及对应配置。
+从旧考试协议迁移时，升级前关闭 `ASSISTANT_UNDERGRADUATE` 并等待在途请求结束。从 Go 环境中删除旧考试地址配置，先更新 Go，再更新 EduApi。确认两个容器位于同一个 `xauat-net`，先验收百科，再在隔离环境开启本科查询。旧版与新版考试协议不兼容，回滚时关闭本科查询并成对恢复镜像及对应配置。
 
 `tools.go` 统一登记意图、模型说明、权限与处理函数。百科仅接收脱敏输入，考试要求 `exams:read`。新增个人工具需同时扩展 EduApi 的授权签发、端点权限和字段裁剪。REST 列表必须满足 `code=0` 且 `total` 等于 `data` 数组长度。
 
 同机将两个容器加入同一外部桥接网络 `xauat-net`。Go 配置 `ALLOW_INTERNAL_HTTP=true`，EduApi 配置 `ASSISTANT_ALLOW_INTERNAL_HTTP=true` 和 `ASSISTANT_CHAT_URL=http://xauat-data-ai:8080/v1/chat`。Go 内置 `GET http://xauat-eduapi:8080/v1/exam`，无需配置教务基础地址或逐项接口地址。Docker 别名必须解析到签发 Grant 的同一实例。无需配置证书或 COMPOSE_TLS。两端都不通过系统代理发送内部凭据。
 
-HTTP 不加密服务密钥、一次性授权、问题和考试数据。只允许可信容器加入网络，禁止公网反代 Go。公网网关拒绝带 `X-Assistant-Service` 的请求，保留 App 的普通 `GET /v1/exam`。限制宿主机 EduApi 端口的直接访问。生产客户端 POST /v1/assistant/chat 到 EduApi。EduApi 向 Go 发送 X-Assistant-Service 和 X-Assistant-Access（granted、login_required、exam_disabled 或 exam_unavailable）。只有 granted 附带 Bearer 一次性 Grant。考试分支仅发送回调服务凭据和 Bearer Grant，不传 Cookie 或学号。仅 HTTP 401 且业务码为 20001 时提示登录。关闭代理缓冲、请求及响应正文和认证头日志。每个 EduApi 副本配独立 Go 实例，回调禁止经随机负载均衡。
+HTTP 不加密服务密钥、一次性授权、问题和教务数据。只允许可信容器加入网络，禁止公网反代 Go。公网网关拒绝带 `X-Assistant-Service` 的请求，保留 App 的普通 `GET /v1/exam`。限制宿主机 EduApi 端口的直接访问。生产客户端 POST /v1/assistant/chat 到 EduApi。EduApi 向 Go 发送 X-Assistant-Service 和 X-Assistant-Access（granted、login_required、exam_disabled 或 exam_unavailable）。只有 granted 附带 Bearer 一次性 Grant。个人查询分支仅发送回调服务凭据和 Bearer Grant，不传 Cookie 或学号。仅 HTTP 401 且业务码为 20001 时提示登录。关闭代理缓冲、请求及响应正文和认证头日志。每个 EduApi 副本配独立 Go 实例，回调禁止经随机负载均衡。
 
 验收题「校园卡丢了怎么补办」，追问「需要去哪里呢」。核对[校园卡](https://baike.xauat.site/zh/wiki/生活/校园卡)第二节，先挂失，可自助补卡或带身份证到后勤卡务中心。无结果题「校园月球基地通行卡怎么补办」。以专用 LuckyWiki 只读凭据联调。考试登录模式只在 EduApi 通过两账号隔离验证后开启。
 

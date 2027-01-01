@@ -56,7 +56,8 @@ type languageModel interface {
 	Summarize(ctx context.Context, message, query string, articles []article) (wikiAnswer, error)
 }
 
-type examProvider interface {
+type educationProvider interface {
+	Read(context.Context, campusRequest, string) ([]campusRecord, error)
 	Exams(ctx context.Context, grant string) ([]exam, error)
 }
 
@@ -87,7 +88,7 @@ type reply struct {
 
 type assistant struct {
 	model    languageModel
-	exams    examProvider
+	edu      educationProvider
 	wiki     wikiProvider
 	now      func() time.Time
 	wikiBase string
@@ -99,7 +100,7 @@ func (a *assistant) respond(ctx context.Context, input chatInput, grant string, 
 	message := cleanInput(input.Message, secrets)
 	topic := cleanInput(input.Context.WikiTopic, secrets)
 	if message == "" {
-		return reply{Code: "unsupported", Text: "你可以问我下一场考试，或查询校园办事资料。"}
+		return reply{Code: "unsupported", Text: "你可以查询考试、课表、成绩、绩点、培养方案、空教室、校车、校园地图和校园办事资料。"}
 	}
 
 	task, err := a.model.Classify(ctx, message, topic)
@@ -117,7 +118,7 @@ func examLoginRequired() reply {
 }
 
 func (a *assistant) nextExam(ctx context.Context, grant string, secrets []string) reply {
-	items, err := a.exams.Exams(ctx, grant)
+	items, err := a.edu.Exams(ctx, grant)
 	if errors.Is(err, errLoginRequired) {
 		return examLoginRequired()
 	}
