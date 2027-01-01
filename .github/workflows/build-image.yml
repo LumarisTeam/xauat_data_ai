@@ -16,12 +16,8 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  # 国内镜像仓库：这两个 Variable 都配了才会双推，没配就只推 ghcr。
-  # 配在 仓库/组织 → Settings → Secrets and variables → Actions → Variables。
-  # 如使用腾讯云 TCR 个人版，MIRROR_REGISTRY=ccr.ccs.tencentyun.com；
-  # MIRROR_NAMESPACE 填 TCR 控制台里建的命名空间，仓库名沿用 $GITHUB_REPOSITORY 的末段。
-  # 配套的 MIRROR_USERNAME / MIRROR_PASSWORD 两个 Secret：用户名是腾讯云账号 ID，
-  # 密码是 TCR 实例管理里「初始化密码」设的固定密码。
+  # 仓库变量 MIRROR_REGISTRY 覆盖组织默认值，指定香港个人版 hkccr.ccs.tencentyun.com。
+  # MIRROR_NAMESPACE=lumaris_hk，登录凭据由组织或仓库 Actions Secrets 提供。
   MIRROR_REGISTRY: ${{ vars.MIRROR_REGISTRY }}
   MIRROR_NAMESPACE: ${{ vars.MIRROR_NAMESPACE }}
 
@@ -58,8 +54,7 @@ jobs:
           image="${REGISTRY}/${repository}"
           name="${repository##*/}"
 
-          # tag 列表：ghcr 永远推；配了国内镜像仓库时，再把同一批 tag 推一份过去，
-          # 好让国内服务器从那边拉，绕开 ghcr 的跨国链路。
+          # 香港 TCR 和 GHCR 使用相同的提交标签。
           {
             echo "tags<<TAGS_EOF"
             echo "${image}:${GITHUB_SHA}"
@@ -79,7 +74,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # 国内镜像仓库：上面两个 Variable 都配了才会登录并多推一份。
+      # TCR 镜像仓库：上面两个 Variable 都配了才会登录并多推一份。
       - name: Sign in to mirror registry
         if: env.MIRROR_REGISTRY != '' && env.MIRROR_NAMESPACE != ''
         uses: docker/login-action@v3

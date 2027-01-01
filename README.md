@@ -121,20 +121,20 @@ docker load -i dist/xauat-data-ai-linux-amd64.tar
 
 ## CI/CD 与服务器部署
 
-沿用 Luminous 的镜像发布流程：PR 到 `main` 时运行 `go vet ./...` 和 `go test ./...`；推送到 `main` 或在 `main` 手动触发 Actions 时，测试通过后构建并推送镜像。GHCR 地址为 `ghcr.io/lijiajunply/xauat_data_ai`（由仓库名自动生成），每次发布包含完整提交 SHA 标签和 `latest`。服务器手动执行拉取部署，不会在 CI 中自动重启。
+[LumarisTeam/xauat_data_ai](https://github.com/LumarisTeam/xauat_data_ai) 沿用 Luminous 的镜像发布流程。PR 到 `main` 时运行 `go vet ./...` 和 `go test ./...`；推送到 `main` 或在 `main` 手动触发 Actions 时，测试通过后构建并推送镜像。GHCR 地址为 `ghcr.io/lumaristeam/xauat_data_ai`（由仓库名自动生成），每次发布包含完整提交 SHA 标签和 `latest`。服务器手动执行拉取部署，不会在 CI 中自动重启。
 
 工作流位于 `.github/workflows/build-image.yml`，使用 `GITHUB_TOKEN` 发布 GHCR，使用 BuildKit/GitHub Actions 缓存。若仓库已有关联的同名 Package，需允许该仓库写入 Package。
 
-需要和 Luminous 一样双推国内镜像仓库时，在 GitHub 仓库的 Settings → Secrets and variables → Actions 配置：
+在 GitHub 仓库的 Settings → Secrets and variables → Actions 中配置香港 TCR。仓库级 `MIRROR_REGISTRY` 和 `MIRROR_NAMESPACE` 覆盖组织默认值，登录凭据可以继承组织配置。确认香港地域的 `lumaris_hk` 命名空间已创建，凭据具有推送权限。
 
 | 类型 | 名称 | 示例或用途 |
 | --- | --- | --- |
-| Variable | `MIRROR_REGISTRY` | `ccr.ccs.tencentyun.com` |
-| Variable | `MIRROR_NAMESPACE` | 自己的 TCR 命名空间 |
+| Variable | `MIRROR_REGISTRY` | `hkccr.ccs.tencentyun.com` |
+| Variable | `MIRROR_NAMESPACE` | `lumaris_hk` |
 | Secret | `MIRROR_USERNAME` | 镜像仓库用户名 |
 | Secret | `MIRROR_PASSWORD` | 镜像仓库密码 |
 
-两个 Variable 都设置后才启用双推；国内镜像仓库的仓库名同样为 `xauat_data_ai`。
+两个 Variable 都设置后启用双推。部署脚本默认从 `hkccr.ccs.tencentyun.com/lumaris_hk/xauat_data_ai:latest` 拉取。若只发布到 GHCR，部署时设置 `USE_GHCR=1`。
 
 服务器需要 Docker、Compose v2、Bash 和 curl。将 `deploy/` 目录复制到服务器，创建配置后部署：
 
@@ -144,15 +144,15 @@ cp .env.example .env
 # 编辑 .env；默认 sample 可先验证部署，再配置 live 模式。
 ./build_from_ghcr.sh
 # 生产发布建议指定完整 SHA，回滚也可以传入历史 SHA 或镜像摘要。
-./build_from_ghcr.sh ghcr.io/lijiajunply/xauat_data_ai:<完整提交SHA>
+./build_from_ghcr.sh hkccr.ccs.tencentyun.com/lumaris_hk/xauat_data_ai:<完整提交SHA>
 ~~~
 
-私有仓库可先 `docker login ghcr.io`（GHCR 使用含 `read:packages` 权限的凭据），或传入 `PULL_USERNAME` 和 `PULL_TOKEN`，脚本通过标准输入登录并在退出时登出。需要保留已有 Docker 登录状态时，使用预先登录的方式。
+私有仓库可先 `docker login hkccr.ccs.tencentyun.com`，使用 GHCR 时执行 `docker login ghcr.io`（GHCR 使用含 `read:packages` 权限的凭据），或传入 `PULL_USERNAME` 和 `PULL_TOKEN`，脚本通过标准输入登录并在退出时登出。需要保留已有 Docker 登录状态时，使用预先登录的方式。
 
-国内镜像拉取可直接传入完整镜像地址，也可设置默认镜像来源；脚本参数由 shell 环境传入，`deploy/.env` 用于应用配置：
+可直接传入完整镜像地址，也可设置默认镜像来源。脚本参数由 shell 环境传入，`deploy/.env` 用于应用配置：
 
 ~~~sh
-MIRROR_REGISTRY=ccr.ccs.tencentyun.com MIRROR_NAMESPACE=你的命名空间 ./build_from_ghcr.sh
+USE_GHCR=1 ./build_from_ghcr.sh
 # USE_GHCR=1 强制使用默认 GHCR 地址；显式 IMAGE 或位置参数始终优先。
 APP_PORT=18080 ./build_from_ghcr.sh
 ~~~
@@ -169,7 +169,7 @@ TLS_KEY_FILE=/run/tls/privkey.pem
 ~~~
 
 ~~~sh
-COMPOSE_TLS=1 ./build_from_ghcr.sh ghcr.io/lijiajunply/xauat_data_ai:<完整提交SHA>
+COMPOSE_TLS=1 ./build_from_ghcr.sh hkccr.ccs.tencentyun.com/lumaris_hk/xauat_data_ai:<完整提交SHA>
 ~~~
 
 证书目录只读挂载到 `/run/tls`。脚本自动检测 HTTP/HTTPS；HTTPS 健康探测跳过证书校验，仅用于宿主机到容器的就绪检查。`.env`、证书和私钥不会进入 Git 或镜像构建上下文。原有 `build.sh` / `make package` 继续用于本地源码打包和 tar 导出。

@@ -8,9 +8,11 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 CONTAINER_NAME=xauat_data_ai
 SERVICE_NAME=xauat_data_ai
-DEFAULT_IMAGE=ghcr.io/lijiajunply/xauat_data_ai:latest
-if [[ "${USE_GHCR:-0}" != 1 && -n "${MIRROR_REGISTRY:-}" && -n "${MIRROR_NAMESPACE:-}" ]]; then
-  DEFAULT_IMAGE="${MIRROR_REGISTRY}/${MIRROR_NAMESPACE}/xauat_data_ai:latest"
+# 默认与本仓库 Actions 的香港 TCR 目标一致，GHCR 保留为备用源。
+if [[ "${USE_GHCR:-0}" == 1 ]]; then
+  DEFAULT_IMAGE=ghcr.io/lumaristeam/xauat_data_ai:latest
+else
+  DEFAULT_IMAGE="${MIRROR_REGISTRY:-hkccr.ccs.tencentyun.com}/${MIRROR_NAMESPACE:-lumaris_hk}/xauat_data_ai:latest"
 fi
 export IMAGE="${IMAGE:-${1:-$DEFAULT_IMAGE}}"
 export APP_PORT="${APP_PORT:-8082}"
